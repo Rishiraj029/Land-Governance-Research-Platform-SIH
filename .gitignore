@@ -62,3 +62,8 @@ temp/
 *.tmp
 *.temp
 
+env/
+__pycache__/
+
+
+AGENTS.md
