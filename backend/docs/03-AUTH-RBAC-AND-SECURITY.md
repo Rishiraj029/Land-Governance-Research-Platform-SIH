@@ -1,96 +1,116 @@
-# 01 · Architecture and Request Flow
+# 03 · Login, Roles and Security
 
-Status words used in all docs: **Exists** (seen in your GitHub code), **Scaffold** (on your computer, as you described it), **Planned** (not built), **Unverified** (cannot be confirmed from the code).
+## 1. Words
+- **Authentication:** who are you?
+- **Authorisation (RBAC):** what may your role do?
+- **JWT / access token:** a signed pass that Supabase gives the browser after login.
 
-## 1. The big picture
+## 2. Fix these first
+These come from reading the current code.
 
-### Today (Exists)
-```mermaid
-flowchart LR
-  R[React app] -->|almost all data| S[(Supabase: Auth, Postgres, Storage)]
-  R -->|AI search only| E[Express server]
-  E --> S
-  E --> G[Gemini]
+| # | Issue | Why it matters | Fix |
+|---|---|---|---|
+| 1 | The frontend only blocks non-public downloads for **signed-out** users | Any signed-in citizen may be able to read `Government-Only` rows | Check the RLS rules (below) |
+| 2 | No RLS script for `repository_documents` is in the repo | Cannot tell who can read or insert documents | Check, then write one |
+| 3 | The upload form lets the user choose any tier | Anyone could publish as `Government-Only` | Service decides what each role may set |
+| 4 | `.gitignore` does not exclude `backend/env/` | Your Python environment could be committed | Add `env/` and `__pycache__/` |
+| 5 | Invite-by-name searches `profiles`, but its rules allow reading only your own row (admins read all) | Inviting likely fails for normal users | Move invite to a backend endpoint |
+
+Check 1 and 2:
+```sql
+select relrowsecurity from pg_class where oid = 'public.repository_documents'::regclass;
+select policyname, cmd, roles, qual, with_check from pg_policies
+where tablename = 'repository_documents';
 ```
-The browser talks to the database directly. The only protection there is Supabase **Row Level Security (RLS)**: rules inside the database that decide which rows each user may see.
+If RLS is `false`, or a `SELECT` rule says `true`, restricted documents are readable by anyone allowed to query the table.
 
-### Target (Planned)
-```mermaid
-flowchart LR
-  R[React app] -->|login| A[Supabase Auth]
-  R -->|all data, with token| F[FastAPI]
-  F --> P[(Postgres + PostGIS + pgvector)]
-  F --> X[(Redis)]
-  F --> N[(Neo4j)]
-  F --> O[(Supabase Storage)]
-  F --> G[Gemini]
-```
-You move one feature at a time. Until a feature moves, it keeps using Supabase directly, so **do not remove RLS rules**.
-
-## 2. The four layers
-
-Think of a government office.
-
-| Layer | Office role | Job |
-|---|---|---|
-| Router | Front desk | Takes the form, checks it is filled correctly, hands back the reply |
-| Auth/RBAC | Security guard | Checks who you are and what your role allows |
-| Service | Officer | Applies the rules and makes the decision |
-| Repository | Record keeper | Fetches and stores records, asks no questions |
-
-**Why bother?**
-- You can change the database without touching HTTP code.
-- You can test business rules without running a server.
-- Permission rules live in one place, so you cannot forget them in one endpoint.
-- In an interview you can point to each responsibility.
-
-**The dependency rule:** calls go downward only. A repository never imports a service. A service never imports a router.
-
-## 3. One request, step by step
-`GET /api/v1/repository/documents/{id}` (Planned)
-
+## 3. How login works (Planned)
 ```mermaid
 sequenceDiagram
-  participant B as Browser
-  participant R as Router
-  participant A as Auth
-  participant S as Service
-  participant D as Repository
+  participant B as React
+  participant S as Supabase Auth
+  participant F as FastAPI
   participant P as Postgres
-  B->>R: GET document + token
-  R->>A: who is this?
-  A->>A: verify token signature and expiry
-  A->>P: read role from profiles
-  A-->>R: user id + role
-  R->>S: get_document(id, user)
-  S->>S: role -> allowed tiers
-  S->>D: find(id, tiers, user id)
-  D->>P: SELECT ... WHERE id AND (tier allowed OR owner)
-  P-->>D: row or nothing
-  D-->>S: document or None
-  S-->>R: document, or NotFound
-  R-->>B: 200, or 404
+  B->>S: email + password
+  S-->>B: access token
+  B->>F: request with "Authorization: Bearer <token>"
+  F->>S: fetch public keys (cached)
+  F->>F: verify signature, expiry, issuer, audience
+  F->>P: select role from profiles where id = token.sub
+  F-->>B: data allowed for that role
 ```
-A forbidden document returns **404, not 403**, so nobody can learn that it exists.
+FastAPI never sees or stores passwords.
 
-## 4. Who stores what
+**Token checks** (`core/security.py`):
+- Keys: `<SUPABASE_URL>/auth/v1/.well-known/jwks.json`
+- Issuer `iss` = `<SUPABASE_URL>/auth/v1`, audience `aud` = `authenticated`, not expired
+- Allow only the expected algorithm (`ES256` or `RS256`)
+- If that key list is empty, your project uses the older shared-secret signing. Switch to signing keys in the Supabase dashboard ([Supabase JWT guide](https://supabase.com/docs/guides/auth/jwts))
 
-| Store | Holds | Analogy | If it is lost |
-|---|---|---|---|
-| PostgreSQL | All real data | The official register | Serious. This is the source of truth |
-| PostGIS (inside Postgres) | Map points and shapes | The register's maps | Same as above |
-| pgvector (inside Postgres) | Meaning-numbers for text chunks | The register's index by meaning | Rebuild from the files |
-| Redis | Cache, request counters, job status | Sticky notes | App is slower, running job status is lost |
-| Neo4j | Links: what cites, covers, comes from what | A wall of connected pins | Rebuild from Postgres |
+**Common mistake:** the token's `role` claim says `authenticated`. That is not your app role. Read the app role from `profiles.role`. Never trust `user_metadata`, because users can edit it.
 
-**Rule:** write to Postgres first. Redis and Neo4j are copies or helpers, never the only home of anything important.
+No token means an anonymous visitor. A **bad** token means `401`, not anonymous.
 
-PostGIS and pgvector are **extensions**, not separate servers. `db/postgres.py` is their only connection module.
+## 4. Roles
+| Role | Meaning | How someone gets it |
+|---|---|---|
+| (signed out) | Visitor | - |
+| `citizen` | Default account | Sign-up (the database trigger sets it, per code comments; trigger SQL is not in the repo) |
+| `researcher` | Verified researcher | An admin sets it |
+| `policymaker` | Government official | An admin sets it |
+| `admin` | Platform manager | An admin, or you in the SQL editor |
 
-## 5. Why not fewer databases?
-Postgres alone can do most of this project. Redis and Neo4j each add something to run and keep in sync, so add them only when their phase arrives:
-- **Redis** when AI calls need rate limits and caching (Phase 4).
-- **Neo4j** when you have real relationship data to walk several steps through (Phase 6). Be ready to say in interviews why a join table was not enough.
+A database trigger in `profiles_and_saved_searches_rls.sql` stops users changing their own role.
 
-## 6. An honest limit
-`README.md` describes a self-hosted, sovereign target (own AI models, Keycloak, Indian government cloud). This build uses hosted Supabase and Gemini for speed. Say so plainly: it is an MVP trade-off, and keeping AI calls behind one service file lets you swap the provider later.
+## 5. What each role may do (proposed)
+| Action | Signed out | citizen | researcher | policymaker | admin |
+|---|---|---|---|---|---|
+| Read `Public` documents | Yes | Yes | Yes | Yes | Yes |
+| Read `Restricted` | No | No | Yes | Yes | Yes |
+| Read `Government-Only` | No | No | No | Yes | Yes |
+| Upload, highest tier allowed | - | Public | Restricted | Government-Only | Government-Only |
+| AI search (rate limited) | Public only | Yes | Yes | Yes | Yes |
+| Simulations, workspaces, submit ideas | No | Yes | Yes | Yes | Yes |
+| Change roles | No | No | No | No | Yes |
+
+Owners can always read their own uploads. To limit officials to their own department later, you would need a department column, which does not exist today.
+
+## 6. Where tiers are enforced
+Write the mapping **once** in `core/access.py`, then use it everywhere.
+
+| Place | How |
+|---|---|
+| Document list and detail | Service passes allowed tiers, the SQL `WHERE` filters |
+| File download | Check the document first, then create a short-lived signed URL |
+| AI search | Filter **before** retrieving chunks (see doc 04) |
+| Workspace documents | Membership **and** tier. Sharing does not raise a member's access |
+| Graph and cache | Same tier filter |
+
+```sql
+where (access_tier = any(:allowed_tiers) or created_by = :user_id)
+```
+
+**RLS warning:** FastAPI's direct database connection normally uses a powerful user that **skips RLS**. Your Python code is then the only guard. Test every role against every tier. Keep RLS on, because the browser still talks to Supabase.
+
+Today the `documents` bucket lets users read only their own folder. Shared downloads therefore need the backend, with the secret key, to create signed URLs after the tier check.
+
+## 7. Secrets
+| Variable | Browser? | Notes |
+|---|---|---|
+| `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` | Yes | Public by design, safe only with RLS |
+| `SUPABASE_URL` | Backend | |
+| `SUPABASE_SECRET_KEY` (service role) | **Never** | Skips all rules |
+| `DATABASE_URL` | **Never** | |
+| `GEMINI_API_KEY` | **Never** | |
+| `REDIS_URL`, `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD` | **Never** | |
+
+- Anything starting with `VITE_` is shipped to every visitor.
+- `.env` stays out of Git. `.env.example` lists names with no values.
+- If a key is ever committed, replace the key. Deleting the file is not enough.
+- A scan of the current files found no API keys or `.env` files. Old Git history was not checked.
+
+## 8. Also do
+- CORS: allow only your frontend address.
+- Limit upload size and accept PDF only at first.
+- Do not log tokens, keys or document text.
+- Log role changes and non-public downloads.

@@ -1,137 +1,119 @@
-# 02 · Database and Graph Design
+# 05 · API Design and Conventions
 
-## 1. How much is verified
-The repo has seed data and access rules but **no `CREATE TABLE` script**. Table and column names below come from your frontend code and SQL files. **Column types, foreign keys, indexes and defaults are Unverified.**
+Everything here is **Planned**. Only `/api/health` and `/api/ai/search` exist today, on Express.
 
-**Do this first (Phase 2):** run these in the Supabase SQL Editor, save the output as `supabase/current_schema.txt`, and check this doc against it.
-```sql
-select table_name, column_name, data_type, is_nullable, column_default
-from information_schema.columns
-where table_schema = 'public'
-order by table_name, ordinal_position;
+## 1. Rules
+- Base path `/api/v1`. Nouns, plural, lowercase: `/repository/documents`.
+- JSON fields in `snake_case`. The frontend maps them to camelCase, as it already does.
+- IDs are UUIDs. Times are ISO 8601 in UTC.
+- Never take `user_id` or `role` from the request. Take them from the token.
+- Every route has Pydantic input and output models.
 
-select tablename, policyname, cmd, roles, qual, with_check
-from pg_policies where schemaname = 'public' order by tablename;
-
-select relname, relrowsecurity from pg_class
-where relnamespace = 'public'::regnamespace and relkind = 'r';
+## 2. Response shapes
+Success:
+```json
+{ "data": { "id": "..." }, "meta": { "request_id": "..." } }
 ```
+List:
+```json
+{ "data": [], "meta": { "page": 1, "page_size": 20, "total": 87, "request_id": "..." } }
+```
+Error:
+```json
+{
+  "error": { "code": "DOCUMENT_NOT_FOUND", "message": "Document not found.", "details": null },
+  "meta": { "request_id": "..." }
+}
+```
+Pagination: `?page=1&page_size=20`, maximum 100, always with a stable sort order.
 
-## 2. Existing tables
-| Table | Columns seen in code |
+## 3. Errors
+Services raise app errors. One handler in `main.py` turns them into responses, so services stay free of HTTP.
+
+| Status | When |
 |---|---|
-| `profiles` | id (= auth user id), full_name, role, institution, created_at, updated_at |
-| `repository_documents` | id, title, description, summary, content_type, theme, author, institution, state, district, language, access_tier, file_path, file_name, file_size, mime_type, published_at, created_by (can be null), created_at, updated_at |
-| `document_bookmarks` | id, user_id, document_id, created_at |
-| `saved_searches` | id, user_id, name, query, filters, created_at |
-| `gis_features` | id, name, state, district, category, theme, **latitude, longitude**, description, dataset_name, created_at |
-| `dashboard_indicators` | id, indicator_name, category, state, district, year, value, unit, source, description, created_at |
-| `simulation_runs` | id, user_id, scenario_name, parameters, results, created_at |
-| `innovations` | id, title, description, category, state, district, status, submitted_by, organization, support_count, created_at, updated_at |
-| `innovation_support` | id, user_id, innovation_id, created_at |
-| `workspaces` | id, name, description, owner_id, status, created_at, updated_at |
-| `workspace_members` | id, workspace_id, user_id, role, created_at |
-| `workspace_documents` | id, workspace_id, document_id, added_by |
-| `research_notes` | id, workspace_id, user_id, title, content, created_at, updated_at |
-| `workspace_tasks` | id, workspace_id, assigned_to, title, description, status, due_date, created_by, created_at, updated_at |
-| `workspace_activity` | id, workspace_id, user_id, action, details, created_at |
+| 200 / 201 / 202 / 204 | OK / created / accepted for background work / deleted |
+| 401 | No token where needed, or a bad token |
+| 403 | Signed in, role not allowed to do this action |
+| 404 | Missing, **or you may not see it** |
+| 409 | Duplicate (already supported, already bookmarked) |
+| 422 | Invalid input |
+| 429 | Too many requests |
+| 500 / 503 | Our bug / a service we depend on is down |
 
-Workspaces are **real tables**, not mock data. Only some dropdown lists still come from `mockWorkspaceData.ts`. Policy proposal drafts are the part kept in browser `localStorage`.
+Never send stack traces or database messages to the client.
 
-```mermaid
-erDiagram
-  profiles ||--o{ repository_documents : uploads
-  profiles ||--o{ workspaces : owns
-  profiles ||--o{ simulation_runs : saves
-  workspaces ||--o{ workspace_members : has
-  workspaces ||--o{ workspace_documents : collects
-  workspaces ||--o{ research_notes : has
-  workspaces ||--o{ workspace_tasks : has
-  repository_documents ||--o{ workspace_documents : "added to"
-  repository_documents ||--o{ document_bookmarks : saved
-  repository_documents ||--o{ document_chunks : "split into (planned)"
-  innovations ||--o{ innovation_support : receives
-```
+## 4. Endpoint map
+"Any" = no login. "User" = any signed-in account. Lists are filtered by tier automatically.
 
-## 3. PostGIS (Planned)
-Map data is currently two plain number columns. Keep them and add a point column that fills itself, so the frontend keeps working.
-```sql
-create extension if not exists postgis with schema extensions;
-
-alter table public.gis_features
-  add column geom geography(Point, 4326)
-  generated always as (
-    st_setsrid(st_makepoint(longitude::double precision,
-                            latitude::double precision), 4326)::geography
-  ) stored;
-
-create index on public.gis_features using gist (geom);
-```
-Note the order: **longitude first, then latitude**. This enables "everything within 50 km of this point" with `ST_DWithin`.
-
-## 4. Chunk table for RAG (Planned)
-A **chunk** is a short piece of a document. An **embedding** is a list of numbers that captures its meaning.
-```sql
-create extension if not exists vector with schema extensions;
-
-create table public.document_chunks (
-  id              uuid primary key default gen_random_uuid(),
-  document_id     uuid not null references public.repository_documents(id) on delete cascade,
-  chunk_index     int  not null,
-  page_number     int  not null,
-  content         text not null,
-  embedding       vector(768) not null,
-  embedding_model text not null,
-  content_tsv     tsvector generated always as (to_tsvector('english', content)) stored,
-  created_at      timestamptz not null default now(),
-  unique (document_id, chunk_index)
-);
-
-create index on public.document_chunks using gin (content_tsv);
-
--- the browser must never read chunks directly
-alter table public.document_chunks enable row level security;
-revoke all on public.document_chunks from anon, authenticated;
-```
-- The access tier is **not copied** here. Queries join to `repository_documents`, so changing a tier takes effect at once.
-- No vector index yet. With a few thousand chunks, an exact scan is fast and never misses a result. Add an HNSW index when search gets slow, and then test filtered searches again.
-
-## 5. Changes to schema
-Put each change in a new, numbered file such as `supabase/migrations/002_document_chunks.sql`. Never edit a script you already ran.
-
-## 6. Redis keys (Planned)
-Pattern: `lgp:<environment>:<purpose>:<details>`. Every key gets an expiry time (TTL).
-
-| Key | Holds | TTL |
+### Health and account
+| Method and path | Who | Phase |
 |---|---|---|
-| `lgp:dev:cache:indicators:<filter-hash>` | Dashboard results | 10 min |
-| `lgp:dev:cache:docs:public:<query-hash>` | Lists for signed-out visitors only | 5 min |
-| `lgp:dev:rate:ai:<user-id or ip>:<minute>` | AI request count | 60 s |
-| `lgp:dev:job:ingest:<job-id>` | queued / running / done / failed | 24 h |
+| `GET /health` (app is alive) | Any | 2 |
+| `GET /health/ready` (database reachable) | Any | 2 |
+| `GET, PATCH /me` | User | 2 |
+| `GET /admin/users`, `PATCH /admin/users/{id}/role` | admin | 6 |
 
-**Cache-aside:** look in Redis, if missing query Postgres, then store the result.
-**Danger:** a cache key that ignores the user can show one person's restricted results to another. Cache only public results at first.
-
-## 7. Neo4j graph (Planned, Phase 6)
-| Node | Key | Filled from |
+### Repository
+| Method and path | Who | Phase |
 |---|---|---|
-| `Document` | id, access_tier | `repository_documents` (exists) |
-| `Theme` | name | `theme` column (exists) |
-| `Institution` | name | `institution` column (exists) |
-| `District`, `State` | name + state | `district`, `state` columns (exists) |
-| `Policy`, `Dataset` | id | **No data source yet** |
+| `GET /repository/documents` (search, filters, sort) | Any | 2 |
+| `GET /repository/documents/{id}` | Any | 2 |
+| `GET /repository/documents/{id}/download-url` | Any, tier checked | 2 |
+| `GET /repository/filters` | Any | 2 |
+| `POST /repository/documents` (upload) | User | 3 |
+| `POST /repository/documents/{id}/ingest` | Owner or admin | 3 |
+| `GET /jobs/{job_id}` | Job owner | 4 |
 
-| Relationship | Data available now? |
-|---|---|
-| `(Document)-[:ABOUT]->(Theme)` | Yes |
-| `(Document)-[:PUBLISHED_BY]->(Institution)` | Yes |
-| `(Document)-[:COVERS]->(District)-[:IN_STATE]->(State)` | Partly. Some rows say "India / National" |
-| `(Document)-[:CITES]->(Document)` | **No.** Needs citation extraction or manual entry |
-| `(Policy)-[:TARGETS_REGION]->(District)` | **No** |
-| `(Dataset)-[:DERIVED_FROM]->(Dataset)` | **No** |
+### AI / RAG
+| Method and path | Who | Phase |
+|---|---|---|
+| `POST /ai/search` (ranked passages) | Any | 4 |
+| `POST /ai/ask` (answer with citations) | Any | 4 |
 
-Build the first three by a sync script that can be re-run safely (`MERGE`). Graph queries must filter by `access_tier` too.
+### GIS, dashboards, simulations
+| Method and path | Who | Phase |
+|---|---|---|
+| `GET /gis/features` (state, category, `bbox`, or `near`) | Any | 5 |
+| `GET /dashboards/indicators`, `GET /dashboards/filters` | Any | 5 |
+| `GET /simulations/scenarios` | Any | 5 |
+| `POST /simulations/runs` (server calculates and saves) | User | 5 |
+| `GET /simulations/runs` | Own only | 5 |
 
-## 8. Data quality warning
-- GIS and dashboard seed data is **illustrative**. Do not present it as real statistics.
-- `supabase/REPOSITORY_DATA_AUDIT.md` marks only 8 of 18 audited documents as verified. Do not let AI answers cite the unverified ones as real publications.
+### Workspaces, innovation, personal, graph
+| Method and path | Who | Phase |
+|---|---|---|
+| `GET, POST /workspaces` | User | 6 |
+| `GET, PATCH, DELETE /workspaces/{id}` | Member / owner | 6 |
+| `.../workspaces/{id}/members`, `documents`, `notes`, `tasks`, `activity` | Member / owner | 6 |
+| `GET /innovations` | Any | 6 |
+| `POST /innovations` | User | 6 |
+| `PUT, DELETE /innovations/{id}/support` | User | 6 |
+| `GET, POST, DELETE /me/saved-searches`, `/me/bookmarks` | Own only | 6 |
+| `GET /graph/documents/{id}/related` | Any | 6 |
+
+## 5. Example
+`POST /api/v1/ai/ask`
+```json
+{ "question": "How do digitised land records affect tenure security?" }
+```
+```json
+{
+  "data": {
+    "answer": "Accessible digital records can support clearer documentation [1].",
+    "citations": [ { "number": 1, "document_id": "...", "title": "...", "page": 4 } ],
+    "disclaimer": "AI-generated. Not official government advice."
+  },
+  "meta": { "request_id": "..." }
+}
+```
+
+## 6. Moving the frontend
+FastAPI runs on port 8000, Express on 4000. In `frontend/vite.config.ts`, list the new rule **before** the old one:
+```ts
+proxy: {
+  '^/api/v1/': { target: 'http://localhost:8000', changeOrigin: true },
+  '^/api/':    { target: 'http://localhost:4000', changeOrigin: true },
+}
+```
+Move one `lib/supabase*.ts` file at a time. `pages/ApiPortal.tsx` also lists the old paths, so update it when Express is removed.

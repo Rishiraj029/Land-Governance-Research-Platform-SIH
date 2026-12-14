@@ -1,95 +1,96 @@
-# 06 · Build Roadmap
+# 01 · Architecture and Request Flow
 
-A **vertical slice** is one feature built through every layer, tested, and connected. Finish one before starting the next.
+Status words used in all docs: **Exists** (seen in your GitHub code), **Scaffold** (on your computer, as you described it), **Planned** (not built), **Unverified** (cannot be confirmed from the code).
 
-Phase 1 (scaffold) is done on your computer.
+## 1. The big picture
 
+### Today (Exists)
 ```mermaid
 flowchart LR
-  P0[Phase 0 Tidy up] --> P2[2 Auth + Repository] --> P3[3 Upload + Ingestion] --> P4[4 AI search] --> P5[5 GIS, Dashboards, Simulations] --> P6[6 Workspaces, Innovation, Graph]
+  R[React app] -->|almost all data| S[(Supabase: Auth, Postgres, Storage)]
+  R -->|AI search only| E[Express server]
+  E --> S
+  E --> G[Gemini]
 ```
+The browser talks to the database directly. The only protection there is Supabase **Row Level Security (RLS)**: rules inside the database that decide which rows each user may see.
 
-## Phase 0 · Tidy up (do this first)
-- [ ] Add `env/` and `__pycache__/` to `.gitignore`
-- [ ] Commit and push the Python scaffold to `backend/`
-- [ ] Run the three queries in doc 02 and save the output
-- [ ] Check the `repository_documents` rules (doc 03, section 2) and fix them if open
-
-**Done when:** GitHub shows the scaffold, and a `citizen` account cannot read a `Government-Only` row.
-
-## Phase 2 · Foundations and first slice
-Build in this order:
-1. Settings, app start, `GET /health`, error handler, response shape
-2. Database connection, `GET /health/ready`
-3. Token check, `GET /me`
-4. `core/access.py` with tests
-5. Repository list, detail, filters, download URL
-6. Point `supabaseRepository.ts` read functions at the API
-
-**Database connection:** use the Supabase **session pooler** string (port 5432). The direct connection needs IPv6 on the free plan, and the transaction pooler (port 6543) does not support prepared statements ([guide](https://supabase.com/docs/guides/database/connecting-to-postgres)).
-
-**Done when:**
-- [ ] `pytest` passes, covering every role against every tier
-- [ ] Bad or expired token gives 401, forbidden document gives 404
-- [ ] No SQL in routers
-- [ ] The Repository page works through FastAPI
-- [ ] You can explain the request flow without notes
-
-## Phase 3 · Upload and ingestion
-1. `document_chunks` migration (turns on pgvector)
-2. Upload endpoint with tier, size and type checks
-3. Extract, chunk, embed, save
-4. Re-ingest endpoint
-
-**Done when:**
-- [ ] A real public PDF produces chunks with correct page numbers
-- [ ] Ingesting twice creates no duplicates
-- [ ] A failed Gemini call leaves no half-saved document chunks
-- [ ] Non-public documents are not sent to a free Gemini key
-
-## Phase 4 · AI search and Redis
-1. Hybrid search (`/ai/search`)
-2. Grounded answers (`/ai/ask`)
-3. Redis: rate limit, job status, public cache
-4. Switch the frontend, then delete the Express code and its proxy rule
-
-**Done when:**
-- [ ] Your test questions find the right pages
-- [ ] A restricted passage never reaches a citizen
-- [ ] Every answer has valid citations or says it cannot answer
-- [ ] Too many requests gives 429
-- [ ] With Redis off, normal reads still work (AI returns 503 to protect your quota)
-
-## Phase 5 · GIS, dashboards, simulations
-1. PostGIS column, GIS endpoints with `near` and `bbox`
-2. Indicator endpoints with caching
-3. Move the formulas from `frontend/src/lib/simulationEngine.ts` into a Python service
-
-**Done when:**
-- [ ] A distance query returns correct features
-- [ ] Python and old TypeScript give the same results for all 4 scenarios
-- [ ] The server, not the browser, calculates saved results
-- [ ] All three pages use the API
-
-## Phase 6 · Collaboration, innovation, graph
-One at a time: workspaces, innovations, saved searches and bookmarks, admin, then Neo4j.
-
-**Done when:**
-- [ ] A non-member cannot read a workspace
-- [ ] A member cannot open a shared document above their tier
-- [ ] One user cannot support an idea twice
-- [ ] The graph can be rebuilt from Postgres with one script
-- [ ] Frontend no longer queries tables directly (Supabase is used for login only)
-- [ ] Table grants to `anon` and `authenticated` are then removed
-
-## Prompt for each step
+### Target (Planned)
+```mermaid
+flowchart LR
+  R[React app] -->|login| A[Supabase Auth]
+  R -->|all data, with token| F[FastAPI]
+  F --> P[(Postgres + PostGIS + pgvector)]
+  F --> X[(Redis)]
+  F --> N[(Neo4j)]
+  F --> O[(Supabase Storage)]
+  F --> G[Gemini]
 ```
-[paste 00-MASTER-CONTEXT-PROMPT.md and the related doc]
-We are on Phase <n>, step <n>: <name>.
-Here are the current files: <paste them>.
-First explain the plan and list the files you will change. Wait for my OK.
-Then write the code and tests, and tell me how to run them.
-```
+You move one feature at a time. Until a feature moves, it keeps using Supabase directly, so **do not remove RLS rules**.
 
-## After each step
-Update section 6 of the master prompt, commit, and write two lines in your own words about what you learned.
+## 2. The four layers
+
+Think of a government office.
+
+| Layer | Office role | Job |
+|---|---|---|
+| Router | Front desk | Takes the form, checks it is filled correctly, hands back the reply |
+| Auth/RBAC | Security guard | Checks who you are and what your role allows |
+| Service | Officer | Applies the rules and makes the decision |
+| Repository | Record keeper | Fetches and stores records, asks no questions |
+
+**Why bother?**
+- You can change the database without touching HTTP code.
+- You can test business rules without running a server.
+- Permission rules live in one place, so you cannot forget them in one endpoint.
+- In an interview you can point to each responsibility.
+
+**The dependency rule:** calls go downward only. A repository never imports a service. A service never imports a router.
+
+## 3. One request, step by step
+`GET /api/v1/repository/documents/{id}` (Planned)
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant R as Router
+  participant A as Auth
+  participant S as Service
+  participant D as Repository
+  participant P as Postgres
+  B->>R: GET document + token
+  R->>A: who is this?
+  A->>A: verify token signature and expiry
+  A->>P: read role from profiles
+  A-->>R: user id + role
+  R->>S: get_document(id, user)
+  S->>S: role -> allowed tiers
+  S->>D: find(id, tiers, user id)
+  D->>P: SELECT ... WHERE id AND (tier allowed OR owner)
+  P-->>D: row or nothing
+  D-->>S: document or None
+  S-->>R: document, or NotFound
+  R-->>B: 200, or 404
+```
+A forbidden document returns **404, not 403**, so nobody can learn that it exists.
+
+## 4. Who stores what
+
+| Store | Holds | Analogy | If it is lost |
+|---|---|---|---|
+| PostgreSQL | All real data | The official register | Serious. This is the source of truth |
+| PostGIS (inside Postgres) | Map points and shapes | The register's maps | Same as above |
+| pgvector (inside Postgres) | Meaning-numbers for text chunks | The register's index by meaning | Rebuild from the files |
+| Redis | Cache, request counters, job status | Sticky notes | App is slower, running job status is lost |
+| Neo4j | Links: what cites, covers, comes from what | A wall of connected pins | Rebuild from Postgres |
+
+**Rule:** write to Postgres first. Redis and Neo4j are copies or helpers, never the only home of anything important.
+
+PostGIS and pgvector are **extensions**, not separate servers. `db/postgres.py` is their only connection module.
+
+## 5. Why not fewer databases?
+Postgres alone can do most of this project. Redis and Neo4j each add something to run and keep in sync, so add them only when their phase arrives:
+- **Redis** when AI calls need rate limits and caching (Phase 4).
+- **Neo4j** when you have real relationship data to walk several steps through (Phase 6). Be ready to say in interviews why a join table was not enough.
+
+## 6. An honest limit
+`README.md` describes a self-hosted, sovereign target (own AI models, Keycloak, Indian government cloud). This build uses hosted Supabase and Gemini for speed. Say so plainly: it is an MVP trade-off, and keeping AI calls behind one service file lets you swap the provider later.

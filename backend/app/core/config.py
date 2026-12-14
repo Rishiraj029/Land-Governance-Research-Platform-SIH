@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     app_env: Literal["development", "test", "production"] = "development"
     api_v1_prefix: str = "/api/v1"
     cors_origins: list[str] = ["http://localhost:5173"]
+    mcp_enabled: bool = False
 
     database_url: SecretStr = SecretStr(
         "postgresql+asyncpg://postgres:change_me@localhost:5432/land_governance"
