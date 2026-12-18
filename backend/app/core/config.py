@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,9 +20,8 @@ class Settings(BaseSettings):
     cors_origins: list[str] = ["http://localhost:5173"]
     mcp_enabled: bool = False
 
-    database_url: SecretStr = SecretStr(
-        "postgresql+asyncpg://postgres:change_me@localhost:5432/land_governance"
-    )
+    database_url: SecretStr | None = None
+    db_ping_timeout_seconds: float = Field(default=10.0, gt=0)
     redis_url: SecretStr = SecretStr("redis://localhost:6379/0")
     neo4j_uri: str = "bolt://localhost:7687"
     neo4j_user: str = "neo4j"

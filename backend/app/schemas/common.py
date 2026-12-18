@@ -37,3 +37,10 @@ class HealthStatus(BaseModel):
     """Health check payload."""
 
     status: Literal["ok"] = "ok"
+
+
+class ReadinessStatus(BaseModel):
+    """Readiness check payload."""
+
+    status: Literal["ready"] = "ready"
+    database: Literal["ok"] = "ok"
