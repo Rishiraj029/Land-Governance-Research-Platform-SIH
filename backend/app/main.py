@@ -1,4 +1,6 @@
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from http import HTTPStatus
 from typing import Any
 from uuid import uuid4
@@ -12,6 +14,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.api.v1.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError
+from app.db.postgres import close_postgres, init_postgres
 from app.schemas.common import ApiResponse, ErrorDetail, ErrorResponse, Meta
 
 logger = logging.getLogger(__name__)
@@ -126,10 +129,24 @@ def _mount_mcp(app: FastAPI) -> None:
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Build and configure the FastAPI application."""
     resolved_settings = settings or get_settings()
-    app = FastAPI(title=resolved_settings.app_name, version="0.1.0")
 
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        init_postgres(app, resolved_settings)
+        try:
+            yield
+        finally:
+            await close_postgres(app)
 
-    
+    app = FastAPI(
+        title=resolved_settings.app_name,
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    app.state.settings = resolved_settings
+    app.state.db_engine = None
+    app.state.db_session_factory = None
+
     @app.middleware("http")
     async def attach_request_id(request: Request, call_next) -> Response:
         request_id = _get_or_create_request_id(request)

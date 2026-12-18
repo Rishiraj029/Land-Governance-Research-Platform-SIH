@@ -53,36 +53,39 @@ Router  ->  Auth/RBAC  ->  Service  ->  Repository  ->  Database
 
 A user can also always read documents they uploaded. *(This table is a proposed default.)*
 
-## 6. Current status (14 December 2026)
+## 6. Current status (15 December 2026)
 | Item | Status |
 |---|---|
 | React frontend, most pages reading Supabase directly | Exists on GitHub |
 | Express backend `backend/src/index.ts` (`/api/health`, `/api/ai/search`) | Exists on GitHub, still used by the frontend |
-| Python FastAPI scaffold (Phase 1, commit `d650005`) | Exists on `feat/health-api` |
-| Phase 2, step 1: `GET /api/v1/health`, request IDs, standard error handler, conditional `/mcp` (`MCP_ENABLED=false` by default) | Built and tested locally (uncommitted) |
+| Phase 2, step 1: `GET /api/v1/health`, `GET /`, request IDs, standard error handler, conditional `/mcp` (`MCP_ENABLED=false`) | Merged to `main` (`acda44c`) |
+| Phase 2, step 2: Async SQLAlchemy + `asyncpg` engine/session (`SSL` required), `lifespan`, `GET /api/v1/health/ready` | Built and tested on `feat/db-connection` (uncommitted) |
 | SQL scripts in `supabase/` (grants and access rules) | Exists. Whether each one was run is unverified |
-| Database connection, auth, repository, RAG, PostGIS, pgvector, Redis, Neo4j | Planned |
+| Auth, repository, RAG, PostGIS, pgvector, Redis, Neo4j | Planned |
 
-**Next slice:** Phase 2, step 2 — Database connection and `GET /api/v1/health/ready` (see `06-STEP-BY-STEP-BUILD-ROADMAP.md`).
+**Next slice:** Phase 2, step 3 — Token check and `GET /api/v1/me` (see `06-STEP-BY-STEP-BUILD-ROADMAP.md`).
 
 ## 7. Folder layout (target)
 ```
 backend/
+  main.py                   # re-exports app for `uvicorn main:app`   [exists]
   app/
-    main.py                 # app factory, request ID, error handlers, optional /mcp mount (MCP_ENABLED) [exists]
-    api/v1/router.py        # joins all route files              [exists]
-    api/v1/health.py        # GET /api/v1/health                   [exists]
-    api/v1/<domain>.py      # one file per feature               [planned]
-    core/config.py          # settings from .env (incl. MCP_ENABLED) [exists]
-    core/security.py        # token check, current user          [scaffold]
-    core/access.py          # role -> allowed tiers              [planned]
-    core/exceptions.py      # AppError base exception              [exists]
-    db/postgres.py redis.py neo4j.py   # connections             [scaffold]
-    schemas/common.py       # ApiResponse, ErrorResponse, HealthStatus [exists]
-    models/ repositories/ services/                              [scaffold, empty]
+    main.py                 # app factory, lifespan, request ID, error handlers, optional /mcp mount [exists]
+    api/v1/router.py        # joins all route files                  [exists]
+    api/v1/health.py        # GET /api/v1/health & /health/ready     [exists]
+    api/v1/<domain>.py      # one file per feature                   [planned]
+    core/config.py          # settings from .env (SecretStr DB URL, MCP_ENABLED) [exists]
+    core/security.py        # token check, current user              [scaffold]
+    core/access.py          # role -> allowed tiers                  [planned]
+    core/exceptions.py      # AppError base exception                [exists]
+    db/postgres.py          # async SQLAlchemy + asyncpg pool/session [exists]
+    db/redis.py neo4j.py    # connections                            [scaffold]
+    schemas/common.py       # ApiResponse, ErrorResponse, Health/Readiness [exists]
+    models/ repositories/ services/                                  [scaffold, empty]
   tests/
-    test_health_and_errors.py # health, request ID, errors, MCP  [exists]
-  docs/                     # these files
+    test_health_and_errors.py  # health, root, request ID, errors, MCP [exists]
+    test_postgres_and_ready.py # Postgres engine, SSL, lifespan, /health/ready [exists]
+  docs/                     # these files + docs/features/
   src/                      # old Express app, delete after Phase 4
 ```
 
